@@ -1,19 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { User } from "firebase/auth";
-import {
-  addDoc,
-  collection,
-  doc,
-  getDoc,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-} from "firebase/firestore";
 import {
   Lock,
   Mic,
@@ -25,15 +10,8 @@ import {
   Video,
   VideoOff,
 } from "lucide-react";
-import { db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { applyCanvasFilter, FILTER_PRESETS, FilterPresetId } from "../lib/videoFilters";
 import { playRingPulse, playSuccessChime } from "../lib/soundFx";
-
-interface PrivateMessengerProps {
-  user: User | null;
-  authReady: boolean;
-  onSignIn: () => void;
-}
 
 interface ThreadItem {
   id: string;
@@ -62,6 +40,23 @@ interface CallDoc {
   answerSdp?: string;
 }
 
+function getOrCreateClientId(): string {
+  const existing = localStorage.getItem("ghub_client_id");
+  if (existing) return existing;
+  const generated = `guest_${Math.random().toString(36).slice(2, 10)}`;
+  localStorage.setItem("ghub_client_id", generated);
+  return generated;
+}
+
+function getOrCreateDefaultPhone(): string {
+  const existing = localStorage.getItem("ghub_my_phone");
+  if (existing) return existing;
+  const suffix = String(1000 + Math.floor(Math.random() * 8999));
+  const phone = `+1 (555) 014-${suffix}`;
+  localStorage.setItem("ghub_my_phone", phone);
+  return phone;
+}
+
 function normalizeDigits(phone: string) {
   return phone.replace(/[^0-9]/g, "");
 }
@@ -74,9 +69,13 @@ const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
 };
 
-export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessengerProps) {
-  const [myPhone, setMyPhone] = useState("");
-  const [phoneInput, setPhoneInput] = useState("");
+export function PrivateMessenger() {
+  const [clientId] = useState<string>(getOrCreateClientId);
+  const [myPhone, setMyPhone] = useState<string>(getOrCreateDefaultPhone);
+  const [phoneInput, setPhoneInput] = useState<string>(getOrCreateDefaultPhone);
+  const [displayName, setDisplayName] = useState<string>(
+    () => localStorage.getItem("ghub_display_name") || "Studio Guest"
+  );
   const [phoneSavedMsg, setPhoneSavedMsg] = useState("");
   const [dialPhone, setDialPhone] = useState("+1 (555) 010-2026");
   const [threads, setThreads] = useState<ThreadItem[]>([]);
@@ -99,113 +98,85 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const addedIceIdsRef = useRef<Set<string>>(new Set());
   const callFilterRef = useRef<FilterPresetId>(callFilter);
   callFilterRef.current = callFilter;
 
-  const uid = user?.uid ?? "";
-
-  // Load user's saved phone number
+  // Register device phone automatically on mount with zero login
   useEffect(() => {
-    if (!authReady || !uid) return;
-    const privPath = `users/${uid}/private`;
-    getDoc(doc(db, privPath, "info"))
-      .then((snap) => {
-        if (snap.exists()) {
-          const ph = String(snap.data()?.phone || "");
-          setMyPhone(ph);
-          setPhoneInput(ph);
+    fetch("/api/messenger/claim-phone", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientId, phone: myPhone, displayName }),
+    }).catch(() => {});
+  }, [clientId, myPhone, displayName]);
+
+  // Poll threads
+  useEffect(() => {
+    const fetchThreads = async () => {
+      try {
+        const res = await fetch(`/api/messenger/threads?clientId=${encodeURIComponent(clientId)}`);
+        const data = await res.json();
+        if (res.ok && Array.isArray(data.threads)) {
+          setThreads(data.threads);
+          if (!activeThreadId && data.threads.length > 0) {
+            setActiveThreadId(data.threads[0].id);
+          }
         }
-      })
-      .catch((err) => handleFirestoreError(err, OperationType.GET, `${privPath}/info`));
-  }, [authReady, uid]);
+      } catch {
+        // ignore transient network glitches
+      }
+    };
+    fetchThreads();
+    const id = setInterval(fetchThreads, 1800);
+    return () => clearInterval(id);
+  }, [clientId, activeThreadId]);
 
-  // Subscribe to user's private threads
+  // Poll messages in active thread
   useEffect(() => {
-    if (!authReady || !uid) {
-      setThreads([]);
-      return;
-    }
-    const q = query(
-      collection(db, "threads"),
-      where("participants", "array-contains", uid),
-      limit(50)
-    );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const list: ThreadItem[] = snap.docs.map((d) => ({
-          id: d.id,
-          participants: d.data().participants || [],
-          targetPhone: d.data().targetPhone || "",
-          targetLabel: d.data().targetLabel || "",
-          lastMessage: d.data().lastMessage || "",
-        }));
-        setThreads(list);
-        if (!activeThreadId && list.length > 0) {
-          setActiveThreadId(list[0].id);
-        }
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, "threads")
-    );
-    return unsub;
-  }, [authReady, uid, activeThreadId]);
-
-  // Subscribe to messages in active thread
-  useEffect(() => {
-    if (!authReady || !uid || !activeThreadId) {
+    if (!activeThreadId) {
       setMessages([]);
       return;
     }
-    const msgPath = `threads/${activeThreadId}/messages`;
-    const q = query(collection(db, msgPath), orderBy("createdAt", "asc"), limit(50));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        setMessages(
-          snap.docs.map((d) => ({
-            id: d.id,
-            senderId: d.data().senderId,
-            senderName: d.data().senderName,
-            body: d.data().body,
-          }))
+    const fetchMsgs = async () => {
+      try {
+        const res = await fetch(
+          `/api/messenger/threads/${encodeURIComponent(activeThreadId)}/messages?clientId=${encodeURIComponent(clientId)}`
         );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, msgPath)
-    );
-    return unsub;
-  }, [authReady, uid, activeThreadId]);
+        const data = await res.json();
+        if (res.ok && Array.isArray(data.messages)) {
+          setMessages(data.messages);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    fetchMsgs();
+    const id = setInterval(fetchMsgs, 1200);
+    return () => clearInterval(id);
+  }, [clientId, activeThreadId]);
 
-  // Subscribe to incoming/active WebRTC call sessions
+  // Poll incoming/active WebRTC calls & ICE candidates
   useEffect(() => {
-    if (!authReady || !uid) return;
-    const q = query(
-      collection(db, "calls"),
-      where("participants", "array-contains", uid),
-      limit(20)
-    );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        for (const d of snap.docs) {
-          const data = d.data();
-          const item: CallDoc = {
-            id: d.id,
-            callerId: data.callerId,
-            participants: data.participants || [],
-            calleePhone: data.calleePhone,
-            mode: data.mode,
-            filterId: (data.filterId as FilterPresetId) || "anime-cel",
-            status: data.status,
-            offerSdp: data.offerSdp,
-            answerSdp: data.answerSdp,
-          };
-          if (item.status === "ringing" && item.callerId !== uid) {
+    const pollCalls = async () => {
+      try {
+        const res = await fetch(`/api/calls?clientId=${encodeURIComponent(clientId)}`);
+        const data = await res.json();
+        if (!res.ok || !Array.isArray(data.calls)) return;
+
+        for (const item of data.calls as CallDoc[]) {
+          if (item.status === "ringing" && item.callerId !== clientId && !activeCall) {
             setIncomingCall(item);
             playRingPulse();
           }
           if (activeCall && item.id === activeCall.id) {
             setActiveCall(item);
-            if (item.status === "active" && item.answerSdp && pcRef.current && !pcRef.current.currentRemoteDescription) {
+            if (
+              item.status === "active" &&
+              item.answerSdp &&
+              pcRef.current &&
+              !pcRef.current.currentRemoteDescription
+            ) {
               pcRef.current
                 .setRemoteDescription(new RTCSessionDescription(JSON.parse(item.answerSdp)))
                 .catch(() => {});
@@ -213,14 +184,37 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
             if (item.status === "ended") {
               cleanupCallMedia();
               setActiveCall(null);
+            } else if (pcRef.current) {
+              const iceRes = await fetch(
+                `/api/calls/${encodeURIComponent(item.id)}/candidates?clientId=${encodeURIComponent(clientId)}`
+              );
+              const iceData = await iceRes.json();
+              if (iceRes.ok && Array.isArray(iceData.candidates)) {
+                for (const c of iceData.candidates) {
+                  if (!addedIceIdsRef.current.has(c.id)) {
+                    addedIceIdsRef.current.add(c.id);
+                    pcRef.current
+                      .addIceCandidate(
+                        new RTCIceCandidate({
+                          candidate: c.candidate,
+                          sdpMid: c.sdpMid,
+                          sdpMLineIndex: c.sdpMLineIndex,
+                        })
+                      )
+                      .catch(() => {});
+                  }
+                }
+              }
             }
           }
         }
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, "calls")
-    );
-    return unsub;
-  }, [authReady, uid, activeCall]);
+      } catch {
+        // ignore
+      }
+    };
+    const id = setInterval(pollCalls, 1200);
+    return () => clearInterval(id);
+  }, [clientId, activeCall]);
 
   // Call timer
   useEffect(() => {
@@ -246,7 +240,8 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
       const vid = rawVideoRef.current;
       if (vid && vid.readyState >= 2 && !camOff) {
         ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-        const preset = FILTER_PRESETS.find((p) => p.id === callFilterRef.current) || FILTER_PRESETS[0];
+        const preset =
+          FILTER_PRESETS.find((p) => p.id === callFilterRef.current) || FILTER_PRESETS[0];
         applyCanvasFilter(
           ctx,
           canvas.width,
@@ -259,7 +254,7 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.fillStyle = "#94a3b8";
         ctx.font = "500 14px 'Plus Jakarta Sans', sans-serif";
-        ctx.fillText(camOff ? "Camera Muted" : "Initializing Filtered Video...", 140, 184);
+        ctx.fillText(camOff ? "Camera Muted" : "Filtered Camera Ready", 145, 184);
       }
       raf = requestAnimationFrame(render);
     };
@@ -272,6 +267,7 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
     localStreamRef.current = null;
     pcRef.current?.close();
     pcRef.current = null;
+    addedIceIdsRef.current.clear();
   };
 
   useEffect(() => {
@@ -281,144 +277,106 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
   const handleSaveMyPhone = async () => {
     setStatusError("");
     setPhoneSavedMsg("");
-    if (!user) {
-      onSignIn();
-      return;
-    }
     const clean = phoneInput.trim();
     if (!isValidPhoneFormat(clean)) {
       setStatusError("Enter a valid phone number (7–20 digits/symbols, e.g. +1 555 234 5678).");
       return;
     }
-    const digits = normalizeDigits(clean);
-    if (digits.length < 7) {
-      setStatusError("Phone number must contain at least 7 digits.");
-      return;
-    }
     try {
-      const profileRef = doc(db, "users", uid);
-      const profileSnap = await getDoc(profileRef);
-      const displayName = (user.displayName || "G Hub Member").slice(0, 64);
-      if (!profileSnap.exists()) {
-        await setDoc(profileRef, {
-          uid,
-          displayName,
-          ghubTag: `ghub-${uid.slice(0, 8)}`,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await updateDoc(profileRef, {
-          displayName,
-          ghubTag: `ghub-${uid.slice(0, 8)}`,
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      await setDoc(doc(db, `users/${uid}/private`, "info"), {
-        phone: clean,
-        email: (user.email || "").slice(0, 128),
-        updatedAt: serverTimestamp(),
+      const res = await fetch("/api/messenger/claim-phone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clientId, phone: clean, displayName }),
       });
-
-      await setDoc(doc(db, "phoneLookup", digits), {
-        ownerId: uid,
-        displayName,
-        updatedAt: serverTimestamp(),
-      });
-
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Unable to update line.");
+      localStorage.setItem("ghub_my_phone", clean);
+      localStorage.setItem("ghub_display_name", displayName);
       setMyPhone(clean);
       setPhoneSavedMsg(`Private line active: ${clean}`);
       playSuccessChime();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `phoneLookup/${digits}`);
+      setStatusError(err instanceof Error ? err.message : "Failed to save phone number.");
     }
   };
 
   const handleStartThread = async () => {
     setStatusError("");
-    if (!user) {
-      onSignIn();
-      return;
-    }
     const target = dialPhone.trim();
     if (!isValidPhoneFormat(target)) {
       setStatusError("Enter a valid recipient phone number (7–20 characters).");
       return;
     }
-    const digits = normalizeDigits(target);
     try {
-      let recipientUid: string | null = null;
-      let targetLabel = target;
-
-      const lookupSnap = await getDoc(doc(db, "phoneLookup", digits));
-      if (lookupSnap.exists()) {
-        recipientUid = lookupSnap.data().ownerId;
-        targetLabel = `${lookupSnap.data().displayName} (${target})`;
-      } else if (digits === "15550102026") {
-        targetLabel = "Maya Studio Line (+1 555 010-2026)";
-      }
-
-      const participants = recipientUid && recipientUid !== uid ? [uid, recipientUid] : [uid];
-      const existing = threads.find((t) => normalizeDigits(t.targetPhone) === digits);
-      if (existing) {
-        setActiveThreadId(existing.id);
-        return;
-      }
-
-      const created = await addDoc(collection(db, "threads"), {
-        participants,
-        targetPhone: target,
-        targetLabel: targetLabel.slice(0, 80),
-        lastMessage: "Private channel opened",
-        createdBy: uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const res = await fetch("/api/messenger/threads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clientId, targetPhone: target }),
       });
-      setActiveThreadId(created.id);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to open thread.");
+      setThreads((prev) => {
+        const exists = prev.some((t) => t.id === data.thread.id);
+        return exists ? prev : [data.thread, ...prev];
+      });
+      setActiveThreadId(data.thread.id);
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, "threads");
+      setStatusError(err instanceof Error ? err.message : "Unable to start thread.");
     }
   };
 
   const handleSendMessage = async () => {
-    if (!user || !activeThreadId || !msgText.trim()) return;
+    if (!activeThreadId || !msgText.trim()) return;
     const body = msgText.trim().slice(0, 2000);
     setMsgText("");
     setSending(true);
     try {
-      const msgPath = `threads/${activeThreadId}/messages`;
-      await addDoc(collection(db, msgPath), {
-        senderId: uid,
-        senderName: (user.displayName || "You").slice(0, 64),
-        body,
-        createdAt: serverTimestamp(),
-      });
-      await updateDoc(doc(db, "threads", activeThreadId), {
-        lastMessage: body.slice(0, 300),
-        updatedAt: serverTimestamp(),
-      });
+      const res = await fetch(
+        `/api/messenger/threads/${encodeURIComponent(activeThreadId)}/messages`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ clientId, senderName: displayName, body }),
+        }
+      );
+      const data = await res.json();
+      if (res.ok && data.message) {
+        setMessages((prev) => [...prev, data.message]);
+      }
 
-      // If messaging the Maya Studio demo line (single participant thread), optionally generate realistic reply
       const activeThread = threads.find((t) => t.id === activeThreadId);
-      if (activeThread && activeThread.participants.length === 1 && normalizeDigits(activeThread.targetPhone) === "15550102026") {
-        const res = await fetch("/api/ai/demo-reply", {
+      if (
+        activeThread &&
+        activeThread.participants.length === 1 &&
+        normalizeDigits(activeThread.targetPhone) === "15550102026"
+      ) {
+        const aiRes = await fetch("/api/ai/demo-reply", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ contactName: "Maya", message: body }),
         });
-        const data = await res.json();
-        if (res.ok && data.reply) {
-          await addDoc(collection(db, msgPath), {
-            senderId: uid,
-            senderName: "Maya (Studio Line)",
-            body: String(data.reply).slice(0, 2000),
-            createdAt: serverTimestamp(),
-          });
+        const aiData = await aiRes.json();
+        if (aiRes.ok && aiData.reply) {
+          const replyRes = await fetch(
+            `/api/messenger/threads/${encodeURIComponent(activeThreadId)}/messages`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                clientId,
+                senderName: "Maya (Studio Line)",
+                body: String(aiData.reply).slice(0, 2000),
+              }),
+            }
+          );
+          const replyData = await replyRes.json();
+          if (replyRes.ok && replyData.message) {
+            setMessages((prev) => [...prev, replyData.message]);
+          }
         }
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `threads/${activeThreadId}/messages`);
+      setStatusError(err instanceof Error ? err.message : "Failed to send message.");
     } finally {
       setSending(false);
     }
@@ -426,10 +384,6 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
 
   const startPrivateCall = async (mode: "video" | "audio") => {
     setStatusError("");
-    if (!user) {
-      onSignIn();
-      return;
-    }
     const target = (threads.find((t) => t.id === activeThreadId)?.targetPhone || dialPhone).trim();
     if (!isValidPhoneFormat(target)) {
       setStatusError("Enter a valid phone number before calling.");
@@ -447,15 +401,9 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
         rawVideoRef.current.play().catch(() => {});
       }
 
-      const digits = normalizeDigits(target);
-      const lookupSnap = await getDoc(doc(db, "phoneLookup", digits));
-      const recipientUid = lookupSnap.exists() ? lookupSnap.data().ownerId : null;
-      const participants = recipientUid && recipientUid !== uid ? [uid, recipientUid] : [uid];
-
       const pc = new RTCPeerConnection(RTC_CONFIG);
       pcRef.current = pc;
 
-      // Send filtered canvas track for video calls when available
       if (mode === "video" && filteredCanvasRef.current) {
         const canvasStream = filteredCanvasRef.current.captureStream(24);
         canvasStream.getVideoTracks().forEach((track) => pc.addTrack(track, canvasStream));
@@ -471,48 +419,45 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
-      const callDocRef = await addDoc(collection(db, "calls"), {
-        callerId: uid,
-        participants,
-        calleePhone: target,
-        mode,
-        filterId: callFilter,
-        status: participants.length === 1 ? "active" : "ringing",
-        offerSdp: JSON.stringify(offer).slice(0, 32000),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const res = await fetch("/api/calls", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          callerId: clientId,
+          calleePhone: target,
+          mode,
+          filterId: callFilter,
+          offerSdp: JSON.stringify(offer),
+        }),
       });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Unable to place call.");
 
       pc.onicecandidate = (ev) => {
         if (ev.candidate) {
-          addDoc(collection(db, `calls/${callDocRef.id}/candidates`), {
-            senderId: uid,
-            candidate: ev.candidate.candidate.slice(0, 2000),
-            sdpMid: ev.candidate.sdpMid ?? "",
-            sdpMLineIndex: ev.candidate.sdpMLineIndex ?? 0,
-            createdAt: serverTimestamp(),
+          fetch(`/api/calls/${encodeURIComponent(data.call.id)}/candidates`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              clientId,
+              candidate: ev.candidate.candidate,
+              sdpMid: ev.candidate.sdpMid ?? "",
+              sdpMLineIndex: ev.candidate.sdpMLineIndex ?? 0,
+            }),
           }).catch(() => {});
         }
       };
 
-      setActiveCall({
-        id: callDocRef.id,
-        callerId: uid,
-        participants,
-        calleePhone: target,
-        mode,
-        filterId: callFilter,
-        status: participants.length === 1 ? "active" : "ringing",
-      });
+      setActiveCall(data.call);
     } catch (err) {
       setStatusError(
-        err instanceof Error ? err.message : "Camera/microphone access is required for private calls."
+        err instanceof Error ? err.message : "Camera/microphone permission is required for calls."
       );
     }
   };
 
   const acceptIncomingCall = async () => {
-    if (!incomingCall || !user) return;
+    if (!incomingCall) return;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: incomingCall.mode === "video",
@@ -539,13 +484,32 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
 
-      await updateDoc(doc(db, "calls", incomingCall.id), {
-        status: "active",
-        answerSdp: JSON.stringify(answer).slice(0, 32000),
-        updatedAt: serverTimestamp(),
-      });
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          fetch(`/api/calls/${encodeURIComponent(incomingCall.id)}/candidates`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              clientId,
+              candidate: ev.candidate.candidate,
+              sdpMid: ev.candidate.sdpMid ?? "",
+              sdpMLineIndex: ev.candidate.sdpMLineIndex ?? 0,
+            }),
+          }).catch(() => {});
+        }
+      };
 
-      setActiveCall({ ...incomingCall, status: "active" });
+      const res = await fetch(`/api/calls/${encodeURIComponent(incomingCall.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clientId,
+          status: "active",
+          answerSdp: JSON.stringify(answer),
+        }),
+      });
+      const data = await res.json();
+      setActiveCall(data.call || { ...incomingCall, status: "active" });
       setIncomingCall(null);
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : "Unable to answer call.");
@@ -554,14 +518,11 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
 
   const endActiveCall = async () => {
     if (activeCall) {
-      try {
-        await updateDoc(doc(db, "calls", activeCall.id), {
-          status: "ended",
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // ignore if already ended
-      }
+      fetch(`/api/calls/${encodeURIComponent(activeCall.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clientId, status: "ended" }),
+      }).catch(() => {});
     }
     cleanupCallMedia();
     setActiveCall(null);
@@ -581,31 +542,14 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
         <div>
           <h1 className="text-2xl font-semibold text-white">Private Messenger &amp; Video Calls</h1>
           <p className="text-sm text-slate-400">
-            Free private messaging to any phone number and peer-to-peer calling with live video filters.
+            Instant private messaging to any phone number and peer-to-peer calling with live video filters — no sign-in required.
           </p>
         </div>
         <div className="flex items-center gap-2 text-xs text-emerald-400">
           <ShieldCheck className="w-4 h-4" />
-          Private Participant Access
+          Direct Private Line Active
         </div>
       </div>
-
-      {!user && (
-        <div className="bg-[#121722] border border-slate-800/90 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="text-base font-semibold text-white">Sign in to claim your private G Hub phone line</h2>
-            <p className="text-xs text-slate-400">
-              Your private phone number, message threads, and live WebRTC calls sync securely across your devices.
-            </p>
-          </div>
-          <button
-            onClick={onSignIn}
-            className="px-4 py-2 text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-slate-950 rounded-lg"
-          >
-            Sign In with Google
-          </button>
-        </div>
-      )}
 
       {/* Incoming Call Banner */}
       {incomingCall && !activeCall && (
@@ -620,9 +564,10 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
             </button>
             <button
               onClick={async () => {
-                await updateDoc(doc(db, "calls", incomingCall.id), {
-                  status: "ended",
-                  updatedAt: serverTimestamp(),
+                await fetch(`/api/calls/${encodeURIComponent(incomingCall.id)}`, {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ clientId, status: "ended" }),
                 });
                 setIncomingCall(null);
               }}
@@ -640,7 +585,8 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="text-xs text-amber-400">
-                {activeCall.status === "ringing" ? "Ringing..." : "Live Encrypted Call"} · {Math.floor(callElapsed / 60)}:{String(callElapsed % 60).padStart(2, "0")}
+                {activeCall.status === "ringing" ? "Ringing..." : "Live Filtered Call"} ·{" "}
+                {Math.floor(callElapsed / 60)}:{String(callElapsed % 60).padStart(2, "0")}
               </p>
               <h2 className="text-lg font-semibold text-white">{activeCall.calleePhone}</h2>
             </div>
@@ -707,6 +653,13 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
           {/* My Phone Line */}
           <div className="bg-[#121722] border border-slate-800/90 rounded-2xl p-4 space-y-3">
             <p className="text-xs font-semibold text-white">Your Private Phone Line</p>
+            <input
+              type="text"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              placeholder="Your display name"
+              className="w-full bg-[#0B0E14] border border-slate-800 rounded-lg px-3 py-2 text-xs text-white"
+            />
             <div className="flex gap-2">
               <input
                 type="tel"
@@ -719,7 +672,7 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
                 onClick={handleSaveMyPhone}
                 className="px-3.5 py-2 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-white rounded-lg whitespace-nowrap"
               >
-                {myPhone ? "Update" : "Claim"}
+                Update
               </button>
             </div>
             {phoneSavedMsg && <p className="text-xs text-emerald-400">{phoneSavedMsg}</p>}
@@ -818,7 +771,7 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
 
               <div className="flex-1 overflow-y-auto py-4 space-y-3">
                 {messages.map((m) => {
-                  const mine = m.senderId === uid && !m.senderName.includes("Maya");
+                  const mine = m.senderId === clientId && !m.senderName.includes("Maya");
                   return (
                     <div key={m.id} className={`flex flex-col ${mine ? "items-end" : "items-start"}`}>
                       <span className="text-[11px] text-slate-500 mb-1">{m.senderName}</span>
@@ -860,7 +813,7 @@ export function PrivateMessenger({ user, authReady, onSignIn }: PrivateMessenger
               <Phone className="w-8 h-8 text-slate-600" />
               <p className="text-sm text-slate-300">Select a conversation or dial any phone number</p>
               <p className="text-xs text-slate-500 max-w-sm">
-                Test immediately with the pre-filled Maya Studio Line (+1 555 010-2026) or message another signed-in G Hub user by their claimed phone number.
+                Your private phone line ({myPhone}) is ready right away. Message or call Maya Studio Line (+1 555 010-2026) or connect directly with another G Hub user by phone number.
               </p>
             </div>
           )}
