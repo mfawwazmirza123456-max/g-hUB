@@ -1,0 +1,249 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'ghubTag', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'ghubTag', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && data.ghubTag is string && data.ghubTag.size() >= 2 && data.ghubTag.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['phone', 'updatedAt'])
+        && data.keys().hasOnly(['phone', 'email', 'updatedAt'])
+        && data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 20
+        && data.phone.matches('^[0-9+\\-() ]{7,20}$')
+        && (!data.keys().hasAny(['email']) || (data.email is string && data.email.size() >= 3 && data.email.size() <= 128))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPhoneLookup(data) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidParticipantList(listVal) {
+      return listVal is list
+        && listVal.size() >= 1
+        && listVal.size() <= 2
+        && listVal[0] is string
+        && isValidId(listVal[0])
+        && (listVal.size() == 1 || (listVal[1] is string && isValidId(listVal[1])));
+    }
+
+    function isValidMessageThread(data) {
+      return data.keys().hasAll(['participants', 'targetPhone', 'targetLabel', 'lastMessage', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['participants', 'targetPhone', 'targetLabel', 'lastMessage', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidParticipantList(data.participants)
+        && request.auth.uid in data.participants
+        && data.targetPhone is string && data.targetPhone.size() >= 7 && data.targetPhone.size() <= 20
+        && data.targetLabel is string && data.targetLabel.size() >= 1 && data.targetLabel.size() <= 80
+        && data.lastMessage is string && data.lastMessage.size() <= 300
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasAll(['senderId', 'senderName', 'body', 'createdAt'])
+        && data.keys().hasOnly(['senderId', 'senderName', 'body', 'createdAt'])
+        && data.senderId is string && data.senderId == request.auth.uid && isValidId(data.senderId)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 64
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 2000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCallSession(data) {
+      return data.keys().hasAll(['callerId', 'participants', 'calleePhone', 'mode', 'filterId', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['callerId', 'participants', 'calleePhone', 'mode', 'filterId', 'status', 'offerSdp', 'answerSdp', 'createdAt', 'updatedAt'])
+        && data.callerId is string && isValidId(data.callerId)
+        && isValidParticipantList(data.participants)
+        && request.auth.uid in data.participants
+        && data.calleePhone is string && data.calleePhone.size() >= 7 && data.calleePhone.size() <= 20
+        && data.mode is string && (data.mode == 'video' || data.mode == 'audio')
+        && data.filterId is string && data.filterId.size() >= 1 && data.filterId.size() <= 40
+        && data.status is string && (data.status == 'ringing' || data.status == 'active' || data.status == 'ended')
+        && (!data.keys().hasAny(['offerSdp']) || (data.offerSdp is string && data.offerSdp.size() <= 32000))
+        && (!data.keys().hasAny(['answerSdp']) || (data.answerSdp is string && data.answerSdp.size() <= 32000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIceCandidate(data) {
+      return data.keys().hasAll(['senderId', 'candidate', 'createdAt'])
+        && data.keys().hasOnly(['senderId', 'candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'])
+        && data.senderId is string && data.senderId == request.auth.uid && isValidId(data.senderId)
+        && data.candidate is string && data.candidate.size() >= 1 && data.candidate.size() <= 2000
+        && (!data.keys().hasAny(['sdpMid']) || (data.sdpMid is string && data.sdpMid.size() <= 64))
+        && (!data.keys().hasAny(['sdpMLineIndex']) || data.sdpMLineIndex is number)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStudioCreation(data) {
+      return data.keys().hasAll(['ownerId', 'kind', 'title', 'summary', 'payload', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'kind', 'title', 'summary', 'payload', 'createdAt'])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.kind is string && (data.kind == 'photo' || data.kind == 'video' || data.kind == 'app')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
+        && data.payload is string && data.payload.size() >= 1 && data.payload.size() <= 80000
+        && data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'ghubTag', 'updatedAt']);
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(docId)
+          && isValidUserPrivateInfo(incoming())
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId)
+          && isValidUserPrivateInfo(incoming())
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'email', 'updatedAt']);
+        allow delete: if false;
+      }
+    }
+
+    match /phoneLookup/{phoneId} {
+      allow get: if isSignedIn() && isValidId(phoneId);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(phoneId)
+        && isValidPhoneLookup(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(phoneId)
+        && existing().ownerId == request.auth.uid
+        && isValidPhoneLookup(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(phoneId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /threads/{threadId} {
+      allow get: if isSignedIn() && isValidId(threadId) && request.auth.uid in existing().participants;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.participants;
+      allow create: if isSignedIn() && isValidId(threadId)
+        && isValidMessageThread(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(threadId)
+        && request.auth.uid in existing().participants
+        && isValidMessageThread(incoming())
+        && incoming().participants == existing().participants
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessage', 'updatedAt']);
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() && isValidId(threadId) && isValidId(messageId)
+          && request.auth.uid in get(/databases/$(database)/documents/threads/$(threadId)).data.participants;
+        allow list: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/threads/$(threadId)).data.participants;
+        allow create: if isSignedIn() && isValidId(threadId) && isValidId(messageId)
+          && isValidChatMessage(incoming())
+          && incoming().createdAt == request.time
+          && request.auth.uid in get(/databases/$(database)/documents/threads/$(threadId)).data.participants;
+        allow update, delete: if false;
+      }
+    }
+
+    match /calls/{callId} {
+      allow get: if isSignedIn() && isValidId(callId) && request.auth.uid in existing().participants;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.participants;
+      allow create: if isSignedIn() && isValidId(callId)
+        && isValidCallSession(incoming())
+        && incoming().callerId == request.auth.uid
+        && incoming().status == 'ringing'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(callId)
+        && request.auth.uid in existing().participants
+        && existing().status != 'ended'
+        && isValidCallSession(incoming())
+        && incoming().callerId == existing().callerId
+        && incoming().participants == existing().participants
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answerSdp', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['filterId', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        );
+      allow delete: if false;
+
+      match /candidates/{candidateId} {
+        allow get: if isSignedIn() && isValidId(callId) && isValidId(candidateId)
+          && request.auth.uid in get(/databases/$(database)/documents/calls/$(callId)).data.participants;
+        allow list: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/calls/$(callId)).data.participants;
+        allow create: if isSignedIn() && isValidId(callId) && isValidId(candidateId)
+          && isValidIceCandidate(incoming())
+          && incoming().createdAt == request.time
+          && request.auth.uid in get(/databases/$(database)/documents/calls/$(callId)).data.participants;
+        allow update, delete: if false;
+      }
+    }
+
+    match /creations/{creationId} {
+      allow get: if isSignedIn() && isValidId(creationId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(creationId)
+        && isValidStudioCreation(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isSignedIn() && isValidId(creationId)
+        && existing().ownerId == request.auth.uid
+        && isValidStudioCreation(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'summary', 'payload']);
+      allow delete: if isSignedIn() && isValidId(creationId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

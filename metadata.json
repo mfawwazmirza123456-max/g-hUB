@@ -1,0 +1,6 @@
+{
+  "name": "G Hub",
+  "description": "All-in-one AI studio for photos, anime filters, videos, and app building, paired with private phone messaging, live filtered video calls, 100 playable games, and categorized utility apps.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
